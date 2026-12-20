@@ -1,10 +1,11 @@
-// bypass.m — v7
-// try_hook_verify: dlsym(RTLD_DEFAULT, "DobbyHook") + fallback por imagen.
-// Resto igual que v6.
+// bypass.m — v8
+// Usa _dyld_register_func_for_add_image para detectar cuándo Fluorite se carga.
+// Resto igual que v7.
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <dlfcn.h>
 #import <string.h>
 #import <stdarg.h>
@@ -21,8 +22,6 @@ static id (*orig_initWFA)(id, SEL, NSString *, va_list);
 static int g_hooks_applied = 0;
 
 #define FMT_PATTERN @"%@%@|%@|%lld|%@|%lld|%@|%@"
-
-// ---------- log a archivo ----------
 
 static void BLOG_write(NSString *msg) {
     static NSLock *lock = nil;
@@ -53,8 +52,6 @@ static void BLOG_write(NSString *msg) {
 
 #define BLOG(fmt, ...) BLOG_write([NSString stringWithFormat:fmt, ##__VA_ARGS__])
 
-// ---------- 1. NSJSONSerialization ----------
-
 static id hook_JSON(id self, SEL _cmd, NSData *data,
                     NSJSONReadingOptions opt, NSError **err) {
     id r = orig_JSON(self, _cmd, data, opt, err);
@@ -77,14 +74,10 @@ static id hook_JSON(id self, SEL _cmd, NSData *data,
     return r;
 }
 
-// ---------- 2. verify_signature ----------
-
 static long long hook_verify(void *a, void *b, void *c, void *d) {
     BLOG(@"hook_verify called");
     return 0xF8AA5D6120F40DB5LL;
 }
-
-// ---------- 3. logs del mensaje firmado ----------
 
 static id hook_strWF_class(id self, SEL _cmd, NSString *fmt, ...) {
     va_list args;
@@ -113,53 +106,64 @@ static id hook_initWFA(id self, SEL _cmd, NSString *fmt, va_list args) {
     return result;
 }
 
-// ---------- buscar Fluorite y hookear ----------
-
-static void try_hook_verify(void) {
+static void hook_fluorite_at_base(intptr_t fluorite_base, const char *fname) {
     if (g_hooks_applied) return;
 
-    // 1. dlsym(RTLD_DEFAULT) — funciona si Fluorite cargó con RTLD_GLOBAL
     DobbyHook_t dobby = (DobbyHook_t)dlsym(RTLD_DEFAULT, "DobbyHook");
-    BLOG(@"dlsym(RTLD_DEFAULT, DobbyHook) = %p", dobby);
-
-    intptr_t fluorite_base = 0;
-
-    if (dobby) {
-        fluorite_base = (intptr_t)dobby - 0x856c;
-        BLOG(@"computed base = %p", (void *)fluorite_base);
+    if (!dobby) {
+        // Fallback: DobbyHook está en Fluorite+0x856c
+        dobby = (DobbyHook_t)(fluorite_base + 0x856c);
+        BLOG(@"dobby fallback base+0x856c = %p", dobby);
     } else {
-        // 2. Fallback: recorrer imágenes
-        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-            const char *name = _dyld_get_image_name(i);
-            if (name) {
-                if (strstr(name, "Fluorite") || strstr(name, "FreeFire")) {
-                    BLOG(@"img[%u] = %s", i, name);
-                }
-                if (strstr(name, "Fluorite")) {
-                    fluorite_base = (intptr_t)_dyld_get_image_header(i);
-                    dobby = (DobbyHook_t)(fluorite_base + 0x856c);
-                    BLOG(@"fallback base = %p (%s)", (void *)fluorite_base, name);
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!fluorite_base || !dobby) {
-        BLOG(@"base=%p dobby=%p — giving up", (void *)fluorite_base, dobby);
-        return;
+        BLOG(@"dobby via dlsym = %p", dobby);
     }
 
     void *verify_addr = (void *)(fluorite_base + 0x15068);
     unsigned char *p = (unsigned char *)verify_addr;
-    BLOG(@"verify bytes: %02x %02x %02x %02x", p[0], p[1], p[2], p[3]);
+    BLOG(@"fluorite base=%p (%s) verify=%p bytes=%02x %02x %02x %02x",
+         (void *)fluorite_base, fname ? fname : "?",
+         verify_addr, p[0], p[1], p[2], p[3]);
 
     int res = dobby(verify_addr, (void *)hook_verify, (void **)&orig_verify);
     BLOG(@"DobbyHook(verify) = %d orig=%p", res, orig_verify);
     if (res == 0) g_hooks_applied = 1;
 }
 
-// ---------- init ----------
+static void image_added_callback(const struct mach_header *mh, intptr_t slide) {
+    Dl_info info;
+    if (dladdr((void *)mh, &info) && info.dli_fname) {
+        if (strstr(info.dli_fname, "Fluorite")) {
+            BLOG(@"image_added: Fluorite at %p (%s) slide=0x%lx",
+                 mh, info.dli_fname, (unsigned long)slide);
+            hook_fluorite_at_base((intptr_t)mh, info.dli_fname);
+        }
+    }
+}
+
+static void try_hook_verify(void) {
+    if (g_hooks_applied) return;
+
+    // 1. dlsym(RTLD_DEFAULT) — si DobbyHook ya está disponible, Fluorite cargó
+    DobbyHook_t dobby = (DobbyHook_t)dlsym(RTLD_DEFAULT, "DobbyHook");
+    BLOG(@"try_hook_verify: dlsym=%p", dobby);
+    if (dobby) {
+        intptr_t base = (intptr_t)dobby - 0x856c;
+        hook_fluorite_at_base(base, "(from dlsym)");
+        return;
+    }
+
+    // 2. Fallback: recorrer imágenes
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "Fluorite")) {
+            intptr_t base = (intptr_t)_dyld_get_image_header(i);
+            BLOG(@"try_hook_verify: found Fluorite image[%u] = %s", i, name);
+            hook_fluorite_at_base(base, name);
+            return;
+        }
+    }
+    BLOG(@"try_hook_verify: Fluorite still not loaded");
+}
 
 __attribute__((constructor))
 static void init_bypass(void) {
@@ -200,6 +204,11 @@ static void init_bypass(void) {
         }
     }
 
+    // Registrar callback para imágenes futuras (Fluorite)
+    _dyld_register_func_for_add_image(image_added_callback);
+    BLOG(@"_dyld_register_func_for_add_image registered");
+
+    // Intentar ahora y reintentar
     try_hook_verify();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
