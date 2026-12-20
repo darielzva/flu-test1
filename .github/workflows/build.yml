@@ -16,31 +16,20 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
-      - name: Compile redirect.dylib
+      - name: Compile gate.dylib
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib \
             -isysroot "$SDK" -miphoneos-version-min=12.0 -fobjc-arc \
-            -framework Foundation -o redirect.dylib src/redirect.m
-
-      - name: Compile bypass.dylib
-        run: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib \
-            -isysroot "$SDK" -miphoneos-version-min=12.0 -fobjc-arc \
-            -framework Foundation -o bypass.dylib src/bypass.m
+            -framework Foundation -framework UIKit -o gate.dylib src/gate.m
 
       - name: Inspect
         run: |
-          file redirect.dylib
-          otool -L redirect.dylib
-          file bypass.dylib
-          otool -L bypass.dylib
+          file gate.dylib
+          otool -L gate.dylib
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: dylibs
-          path: |
-            redirect.dylib
-            bypass.dylib
+          name: gate-dylib
+          path: gate.dylib
