@@ -1,11 +1,11 @@
-// bypass.m — v8
-// Usa _dyld_register_func_for_add_image para detectar cuándo Fluorite se carga.
-// Resto igual que v7.
+// bypass.m — v9
+// Busca Fluorite por imagen (dlopen RTLD_NOLOAD + dlsym DobbyHook).
+// Hookea verify_signature (0x15068) → devuelve 0xF8AA5D6120F40DB5.
+// Logs a Documents/bypass.log (Filza).
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
-#import <mach-o/loader.h>
 #import <dlfcn.h>
 #import <string.h>
 #import <stdarg.h>
@@ -16,12 +16,7 @@ typedef int (*DobbyHook_t)(void *address, void *replace, void **origin);
 
 static id (*orig_JSON)(id, SEL, NSData *, NSJSONReadingOptions, NSError **);
 static long long (*orig_verify)(void *, void *, void *, void *);
-static id (*orig_strWF_class)(id, SEL, NSString *, ...);
-static id (*orig_strWF_inst)(id, SEL, NSString *, ...);
-static id (*orig_initWFA)(id, SEL, NSString *, va_list);
 static int g_hooks_applied = 0;
-
-#define FMT_PATTERN @"%@%@|%@|%lld|%@|%lld|%@|%@"
 
 static void BLOG_write(NSString *msg) {
     static NSLock *lock = nil;
@@ -29,8 +24,7 @@ static void BLOG_write(NSString *msg) {
     dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
     [lock lock];
     @try {
-        NSString *dir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
-                                                             NSUserDomainMask, YES) firstObject];
+        NSString *dir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
         if (!dir) return;
         NSString *path = [dir stringByAppendingPathComponent:@"bypass.log"];
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
@@ -42,18 +36,15 @@ static void BLOG_write(NSString *msg) {
         [fh seekToEndOfFile];
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         [df setDateFormat:@"HH:mm:ss.SSS"];
-        NSString *line = [NSString stringWithFormat:@"[%@] %@\n",
-                          [df stringFromDate:[NSDate date]], msg];
+        NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
         [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
         [fh closeFile];
     } @catch (NSException *e) {}
     [lock unlock];
 }
-
 #define BLOG(fmt, ...) BLOG_write([NSString stringWithFormat:fmt, ##__VA_ARGS__])
 
-static id hook_JSON(id self, SEL _cmd, NSData *data,
-                    NSJSONReadingOptions opt, NSError **err) {
+static id hook_JSON(id self, SEL _cmd, NSData *data, NSJSONReadingOptions opt, NSError **err) {
     id r = orig_JSON(self, _cmd, data, opt, err);
     if ([r isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *d = [r mutableCopy];
@@ -79,90 +70,47 @@ static long long hook_verify(void *a, void *b, void *c, void *d) {
     return 0xF8AA5D6120F40DB5LL;
 }
 
-static id hook_strWF_class(id self, SEL _cmd, NSString *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    NSString *result = [[NSString alloc] initWithFormat:fmt arguments:args];
-    va_end(args);
-    if (fmt && [fmt isEqualToString:FMT_PATTERN])
-        BLOG(@"SIG_MSG(class)=[%@]", result);
-    return result;
-}
-
-static id hook_strWF_inst(id self, SEL _cmd, NSString *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    NSString *result = [[NSString alloc] initWithFormat:fmt arguments:args];
-    va_end(args);
-    if (fmt && [fmt isEqualToString:FMT_PATTERN])
-        BLOG(@"SIG_MSG(inst)=[%@]", result);
-    return result;
-}
-
-static id hook_initWFA(id self, SEL _cmd, NSString *fmt, va_list args) {
-    NSString *result = orig_initWFA(self, _cmd, fmt, args);
-    if (fmt && [fmt isEqualToString:FMT_PATTERN])
-        BLOG(@"SIG_MSG(init)=[%@]", result);
-    return result;
-}
-
-static void hook_fluorite_at_base(intptr_t fluorite_base, const char *fname) {
-    if (g_hooks_applied) return;
-
-    DobbyHook_t dobby = (DobbyHook_t)dlsym(RTLD_DEFAULT, "DobbyHook");
-    if (!dobby) {
-        // Fallback: DobbyHook está en Fluorite+0x856c
-        dobby = (DobbyHook_t)(fluorite_base + 0x856c);
-        BLOG(@"dobby fallback base+0x856c = %p", dobby);
-    } else {
-        BLOG(@"dobby via dlsym = %p", dobby);
-    }
-
-    void *verify_addr = (void *)(fluorite_base + 0x15068);
-    unsigned char *p = (unsigned char *)verify_addr;
-    BLOG(@"fluorite base=%p (%s) verify=%p bytes=%02x %02x %02x %02x",
-         (void *)fluorite_base, fname ? fname : "?",
-         verify_addr, p[0], p[1], p[2], p[3]);
-
-    int res = dobby(verify_addr, (void *)hook_verify, (void **)&orig_verify);
-    BLOG(@"DobbyHook(verify) = %d orig=%p", res, orig_verify);
-    if (res == 0) g_hooks_applied = 1;
-}
-
-static void image_added_callback(const struct mach_header *mh, intptr_t slide) {
-    Dl_info info;
-    if (dladdr((void *)mh, &info) && info.dli_fname) {
-        if (strstr(info.dli_fname, "Fluorite")) {
-            BLOG(@"image_added: Fluorite at %p (%s) slide=0x%lx",
-                 mh, info.dli_fname, (unsigned long)slide);
-            hook_fluorite_at_base((intptr_t)mh, info.dli_fname);
-        }
-    }
-}
-
 static void try_hook_verify(void) {
     if (g_hooks_applied) return;
 
-    // 1. dlsym(RTLD_DEFAULT) — si DobbyHook ya está disponible, Fluorite cargó
+    // 1. dlsym global
     DobbyHook_t dobby = (DobbyHook_t)dlsym(RTLD_DEFAULT, "DobbyHook");
-    BLOG(@"try_hook_verify: dlsym=%p", dobby);
     if (dobby) {
         intptr_t base = (intptr_t)dobby - 0x856c;
-        hook_fluorite_at_base(base, "(from dlsym)");
-        return;
+        BLOG(@"dlsym(RTLD_DEFAULT) DobbyHook=%p base=%p", dobby, (void *)base);
     }
 
-    // 2. Fallback: recorrer imágenes
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+    // 2. por imagen: dlopen(RTLD_NOLOAD) + dlsym("DobbyHook")
+    uint32_t count = _dyld_image_count();
+    BLOG(@"try_hook_verify: image count=%u", count);
+    for (uint32_t i = 0; i < count; i++) {
         const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "Fluorite")) {
-            intptr_t base = (intptr_t)_dyld_get_image_header(i);
-            BLOG(@"try_hook_verify: found Fluorite image[%u] = %s", i, name);
-            hook_fluorite_at_base(base, name);
+        if (!name) continue;
+        // solo las que tengan pinta de ser el framework/unity
+        if (!strstr(name, "Fluorite") && !strstr(name, "Unity") && !strstr(name, "FreeFire")) continue;
+        void *h = dlopen(name, RTLD_NOLOAD | RTLD_GLOBAL);
+        if (!h) {
+            BLOG(@"img[%u] %s: dlopen NOLOAD failed", i, name);
+            continue;
+        }
+        void *sym = dlsym(h, "DobbyHook");
+        BLOG(@"img[%u] %s: handle=%p DobbyHook=%p", i, name, h, sym);
+        if (sym) {
+            dobby = (DobbyHook_t)sym;
+            intptr_t base = (intptr_t)sym - 0x856c;
+            void *verify_addr = (void *)(base + 0x15068);
+            unsigned char *p = (unsigned char *)verify_addr;
+            BLOG(@"found DobbyHook in %s: base=%p verify=%p bytes=%02x %02x %02x %02x",
+                 name, (void *)base, verify_addr, p[0], p[1], p[2], p[3]);
+            int res = dobby(verify_addr, (void *)hook_verify, (void **)&orig_verify);
+            BLOG(@"DobbyHook(verify) = %d orig=%p", res, orig_verify);
+            if (res == 0) g_hooks_applied = 1;
+            dlclose(h);
             return;
         }
+        dlclose(h);
     }
-    BLOG(@"try_hook_verify: Fluorite still not loaded");
+    BLOG(@"try_hook_verify: DobbyHook not found anywhere");
 }
 
 __attribute__((constructor))
@@ -179,36 +127,6 @@ static void init_bypass(void) {
         }
     }
 
-    if (!orig_strWF_class) {
-        Method mC = class_getClassMethod([NSString class], @selector(stringWithFormat:));
-        if (mC) {
-            orig_strWF_class = (id (*)(id, SEL, NSString *, ...))
-                method_setImplementation(mC, (IMP)hook_strWF_class);
-            BLOG(@"+stringWithFormat hooked");
-        }
-    }
-    if (!orig_strWF_inst) {
-        Method mI = class_getInstanceMethod([NSString class], @selector(stringWithFormat:));
-        if (mI) {
-            orig_strWF_inst = (id (*)(id, SEL, NSString *, ...))
-                method_setImplementation(mI, (IMP)hook_strWF_inst);
-            BLOG(@"-stringWithFormat hooked");
-        }
-    }
-    if (!orig_initWFA) {
-        Method mA = class_getInstanceMethod([NSString class], @selector(initWithFormat:arguments:));
-        if (mA) {
-            orig_initWFA = (id (*)(id, SEL, NSString *, va_list))
-                method_setImplementation(mA, (IMP)hook_initWFA);
-            BLOG(@"-initWithFormat:arguments: hooked");
-        }
-    }
-
-    // Registrar callback para imágenes futuras (Fluorite)
-    _dyld_register_func_for_add_image(image_added_callback);
-    BLOG(@"_dyld_register_func_for_add_image registered");
-
-    // Intentar ahora y reintentar
     try_hook_verify();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
