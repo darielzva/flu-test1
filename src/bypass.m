@@ -1,7 +1,10 @@
-// bypass.m — v5
-// Cambio respecto a v4: el hook a 0x15068 se aplica con dispatch_after (3s)
-// porque Fluorite aún no está cargado cuando corre el constructor.
-// El resto igual.
+// bypass.m — v6
+// Hooks:
+//   1. +[NSJSONSerialization JSONObjectWithData:options:error:] → extiende exp_i en respuestas JSON.
+//   2. DobbyHook sobre Fluorite+0x15068 (verify_signature) → devuelve 0xF8AA5D6120F40DB5.
+//      Resolución: dlopen(Fluorite) + dlsym(handle,"DobbyHook"), base = dobby - 0x856c.
+//   3. Log del mensaje firmado (stringWithFormat / initWithFormat:arguments:).
+//   Logs a Documents/bypass.log (leer con Filza).
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -10,6 +13,7 @@
 #import <string.h>
 #import <stdarg.h>
 #import <dispatch/dispatch.h>
+#import <unistd.h>
 
 typedef int (*DobbyHook_t)(void *address, void *replace, void **origin);
 
@@ -22,7 +26,7 @@ static int g_hooks_applied = 0;
 
 #define FMT_PATTERN @"%@%@|%@|%lld|%@|%lld|%@|%@"
 
-// --- Log a archivo ---
+// ---------- log a archivo ----------
 
 static void BLOG_write(NSString *msg) {
     static NSLock *lock = nil;
@@ -30,7 +34,8 @@ static void BLOG_write(NSString *msg) {
     dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
     [lock lock];
     @try {
-        NSString *dir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        NSString *dir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                             NSUserDomainMask, YES) firstObject];
         if (!dir) return;
         NSString *path = [dir stringByAppendingPathComponent:@"bypass.log"];
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
@@ -42,7 +47,8 @@ static void BLOG_write(NSString *msg) {
         [fh seekToEndOfFile];
         NSDateFormatter *df = [[NSDateFormatter alloc] init];
         [df setDateFormat:@"HH:mm:ss.SSS"];
-        NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
+        NSString *line = [NSString stringWithFormat:@"[%@] %@\n",
+                          [df stringFromDate:[NSDate date]], msg];
         [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
         [fh closeFile];
     } @catch (NSException *e) {}
@@ -51,9 +57,10 @@ static void BLOG_write(NSString *msg) {
 
 #define BLOG(fmt, ...) BLOG_write([NSString stringWithFormat:fmt, ##__VA_ARGS__])
 
-// --- Hooks ---
+// ---------- 1. NSJSONSerialization ----------
 
-static id hook_JSON(id self, SEL _cmd, NSData *data, NSJSONReadingOptions opt, NSError **err) {
+static id hook_JSON(id self, SEL _cmd, NSData *data,
+                    NSJSONReadingOptions opt, NSError **err) {
     id r = orig_JSON(self, _cmd, data, opt, err);
     if ([r isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *d = [r mutableCopy];
@@ -74,10 +81,14 @@ static id hook_JSON(id self, SEL _cmd, NSData *data, NSJSONReadingOptions opt, N
     return r;
 }
 
+// ---------- 2. verify_signature ----------
+
 static long long hook_verify(void *a, void *b, void *c, void *d) {
     BLOG(@"hook_verify called");
     return 0xF8AA5D6120F40DB5LL;
 }
+
+// ---------- 3. logs del mensaje firmado ----------
 
 static id hook_strWF_class(id self, SEL _cmd, NSString *fmt, ...) {
     va_list args;
@@ -106,41 +117,73 @@ static id hook_initWFA(id self, SEL _cmd, NSString *fmt, va_list args) {
     return result;
 }
 
-// --- Buscar Fluorite y hookear ---
+// ---------- buscar Fluorite y hookear ----------
 
 static void try_hook_verify(void) {
     if (g_hooks_applied) return;
 
-    intptr_t base = 0;
-    const char *found_name = NULL;
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "Fluorite")) {
-            base = (intptr_t)_dyld_get_image_header(i);
-            found_name = name;
-            break;
+    // 1. dlopen del framework (path desde mainBundle)
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    NSString *fluoritePath = [bundlePath stringByAppendingPathComponent:
+                              @"Frameworks/Fluorite.framework/Fluorite"];
+    void *handle = dlopen([fluoritePath UTF8String], RTLD_NOW | RTLD_GLOBAL);
+    BLOG(@"dlopen Fluorite = %p (%s)", handle, [fluoritePath UTF8String]);
+
+    if (!handle) {
+        // fallback: recorrer imágenes cargadas
+        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (name && strstr(name, "Fluorite")) {
+                handle = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
+                BLOG(@"dlopen by image name = %p (%s)", handle, name);
+                break;
+            }
         }
     }
-    if (!base) {
-        BLOG(@"try_hook_verify: Fluorite still not found");
+    if (!handle) {
+        BLOG(@"try_hook_verify: no Fluorite handle");
         return;
     }
-    BLOG(@"Fluorite base = %p (%s)", (void *)base, found_name);
 
-    DobbyHook_t dobby = (DobbyHook_t)dlsym(RTLD_DEFAULT, "DobbyHook");
-    BLOG(@"dlsym DobbyHook = %p", dobby);
-    if (!dobby) dobby = (DobbyHook_t)(base + 0x856c);
-    if (!dobby) { BLOG(@"DobbyHook still null, giving up"); return; }
+    // 2. dlsym(DobbyHook) del handle
+    DobbyHook_t dobby = (DobbyHook_t)dlsym(handle, "DobbyHook");
+    BLOG(@"dlsym(handle) DobbyHook = %p", dobby);
 
-    void *target = (void *)(base + 0x15068);
-    unsigned char *p = (unsigned char *)target;
+    intptr_t fluorite_base = 0;
+
+    if (dobby) {
+        // DobbyHook está en Fluorite+0x856c → base = dobby - 0x856c
+        fluorite_base = (intptr_t)dobby - 0x856c;
+        BLOG(@"computed base = %p", (void *)fluorite_base);
+    } else {
+        // fallback: buscar por nombre de imagen
+        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (name && strstr(name, "Fluorite")) {
+                fluorite_base = (intptr_t)_dyld_get_image_header(i);
+                dobby = (DobbyHook_t)(fluorite_base + 0x856c);
+                BLOG(@"fallback base = %p (%s)", (void *)fluorite_base, name);
+                break;
+            }
+        }
+    }
+
+    if (!fluorite_base || !dobby) {
+        BLOG(@"base=%p dobby=%p — giving up", (void *)fluorite_base, dobby);
+        return;
+    }
+
+    // 3. hookear verify (0x15068)
+    void *verify_addr = (void *)(fluorite_base + 0x15068);
+    unsigned char *p = (unsigned char *)verify_addr;
     BLOG(@"verify bytes: %02x %02x %02x %02x", p[0], p[1], p[2], p[3]);
-    int res = dobby(target, (void *)hook_verify, (void **)&orig_verify);
-    BLOG(@"DobbyHook(0x15068) = %d orig=%p", res, orig_verify);
+
+    int res = dobby(verify_addr, (void *)hook_verify, (void **)&orig_verify);
+    BLOG(@"DobbyHook(verify) = %d orig=%p", res, orig_verify);
     if (res == 0) g_hooks_applied = 1;
 }
 
-// --- init ---
+// ---------- init ----------
 
 __attribute__((constructor))
 static void init_bypass(void) {
@@ -183,7 +226,7 @@ static void init_bypass(void) {
         }
     }
 
-    // 3. verify: intentar ahora, y reintentar con dispatch_after
+    // 3. verify: intentar ahora y reintentar con dispatch_after
     try_hook_verify();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
