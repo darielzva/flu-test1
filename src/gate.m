@@ -1,4 +1,8 @@
-// gate.m — pide key, valida contra tu server, cierra si es inválida
+// gate.m — v2
+// Overlay de key encima del juego. Re-asserta si el juego lo tapa.
+// Valida contra tu server. Si es inválida → Exit.
+// Logs a Documents/gate.log.
+
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <stdlib.h>
@@ -26,15 +30,21 @@ static void glog(NSString *msg) {
 @interface GateController : NSObject
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, strong) UITextField *keyField;
+@property (nonatomic, assign) BOOL passed;
 @end
 
 @implementation GateController
 
 - (void)show {
+    if (self.passed) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.passed) return;
+        if (self.window && !self.window.hidden) return;
+
         UIWindow *w = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-        w.windowLevel = UIWindowLevelAlert + 1;
+        w.windowLevel = UIWindowLevelAlert + 100;
         w.backgroundColor = [UIColor blackColor];
+        w.opaque = YES;
 
         UIViewController *vc = [[UIViewController alloc] init];
         vc.view.backgroundColor = [UIColor blackColor];
@@ -56,7 +66,7 @@ static void glog(NSString *msg) {
         [w makeKeyAndVisible];
         self.window = w;
         self.keyField = tf;
-        glog(@"gate shown");
+        glog(@"gate shown (level Alert+100)");
     });
 }
 
@@ -82,6 +92,7 @@ static void glog(NSString *msg) {
         glog([NSString stringWithFormat:@"response: %@", json]);
         if ([json[@"valid"] boolValue]) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                self.passed = YES;
                 [self.window setHidden:YES];
                 self.window = nil;
                 glog(@"gate passed");
@@ -105,12 +116,49 @@ static void glog(NSString *msg) {
 
 static GateController *g_gate;
 
+static void reassert_gate(void) {
+    if (!g_gate || g_gate.passed) return;
+    if (g_gate.window && !g_gate.window.hidden) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_gate.window && !g_gate.window.hidden) {
+                [g_gate.window makeKeyAndVisible];
+                [g_gate.window bringSubviewToFront:g_gate.window.rootViewController.view];
+                glog(@"gate reasserted");
+            }
+        });
+    } else {
+        [g_gate show];
+    }
+}
+
 __attribute__((constructor))
 static void init_gate(void) {
     glog(@"gate init");
     g_gate = [[GateController alloc] init];
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        reassert_gate();
+    }];
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeVisibleNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            reassert_gate();
+        });
+    }];
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [g_gate show];
     });
+
+    [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
+        reassert_gate();
+    }];
 }
