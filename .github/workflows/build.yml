@@ -1,0 +1,43 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          clang --version
+
+      - name: Compile arm64 dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=12.0 \
+            -fobjc-arc \
+            -framework Foundation \
+            -o bypass.dylib \
+            src/bypass.m
+
+      - name: Inspect binary
+        run: |
+          file bypass.dylib
+          otool -L bypass.dylib
+          nm -gU bypass.dylib | head -50
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bypass-dylib
+          path: bypass.dylib
