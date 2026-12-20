@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-static NSString *const kYourEndpoint = @"https://susan-obtained-married-coffee.trycloudflare.com";
+static NSString *const kYourEndpoint = @"https://productions-shot-improve-encounter.trycloudflare.com";
 
 static id (*orig_URLWithString)(id, SEL, NSString *);
 
