@@ -86,7 +86,7 @@ static void glog(NSString *msg) {
         [w makeKeyAndVisible];
         self.window = w;
         self.keyField = tf;
-        glog(@"gate shown (windowLevel=%f, scene=%p)", w.windowLevel, scene);
+        glog([NSString stringWithFormat:@"gate shown (windowLevel=%f, scene=%p)", w.windowLevel, scene]);
     });
 }
 
