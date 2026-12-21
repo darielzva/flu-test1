@@ -1,5 +1,5 @@
 // bypass.m — v9
-// Busca Fluorite por imagen (dlopen RTLD_NOLOAD + dlsym DobbyHook).
+// Busca DobbyHook en cada imagen (dlopen RTLD_NOLOAD + dlsym).
 // Hookea verify_signature (0x15068) → devuelve 0xF8AA5D6120F40DB5.
 // Logs a Documents/bypass.log (Filza).
 
@@ -73,36 +73,37 @@ static long long hook_verify(void *a, void *b, void *c, void *d) {
 static void try_hook_verify(void) {
     if (g_hooks_applied) return;
 
-    // 1. dlsym global
     DobbyHook_t dobby = (DobbyHook_t)dlsym(RTLD_DEFAULT, "DobbyHook");
+    BLOG(@"try_hook_verify: image count=%u dlsym=%p", _dyld_image_count(), dobby);
+
     if (dobby) {
         intptr_t base = (intptr_t)dobby - 0x856c;
-        BLOG(@"dlsym(RTLD_DEFAULT) DobbyHook=%p base=%p", dobby, (void *)base);
+        void *verify_addr = (void *)(base + 0x15068);
+        unsigned char *p = (unsigned char *)verify_addr;
+        BLOG(@"dlsym DobbyHook=%p base=%p verify=%p bytes=%02x %02x %02x %02x",
+             dobby, (void *)base, verify_addr, p[0], p[1], p[2], p[3]);
+        int res = dobby(verify_addr, (void *)hook_verify, (void **)&orig_verify);
+        BLOG(@"DobbyHook(verify) = %d orig=%p", res, orig_verify);
+        if (res == 0) g_hooks_applied = 1;
+        return;
     }
 
-    // 2. por imagen: dlopen(RTLD_NOLOAD) + dlsym("DobbyHook")
     uint32_t count = _dyld_image_count();
-    BLOG(@"try_hook_verify: image count=%u", count);
     for (uint32_t i = 0; i < count; i++) {
         const char *name = _dyld_get_image_name(i);
         if (!name) continue;
-        // solo las que tengan pinta de ser el framework/unity
         if (!strstr(name, "Fluorite") && !strstr(name, "Unity") && !strstr(name, "FreeFire")) continue;
         void *h = dlopen(name, RTLD_NOLOAD | RTLD_GLOBAL);
-        if (!h) {
-            BLOG(@"img[%u] %s: dlopen NOLOAD failed", i, name);
-            continue;
-        }
+        if (!h) continue;
         void *sym = dlsym(h, "DobbyHook");
         BLOG(@"img[%u] %s: handle=%p DobbyHook=%p", i, name, h, sym);
         if (sym) {
-            dobby = (DobbyHook_t)sym;
             intptr_t base = (intptr_t)sym - 0x856c;
             void *verify_addr = (void *)(base + 0x15068);
             unsigned char *p = (unsigned char *)verify_addr;
             BLOG(@"found DobbyHook in %s: base=%p verify=%p bytes=%02x %02x %02x %02x",
                  name, (void *)base, verify_addr, p[0], p[1], p[2], p[3]);
-            int res = dobby(verify_addr, (void *)hook_verify, (void **)&orig_verify);
+            int res = ((DobbyHook_t)sym)(verify_addr, (void *)hook_verify, (void **)&orig_verify);
             BLOG(@"DobbyHook(verify) = %d orig=%p", res, orig_verify);
             if (res == 0) g_hooks_applied = 1;
             dlclose(h);
