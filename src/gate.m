@@ -1,4 +1,5 @@
-// gate.m — v3: usa UIWindowScene + windowLevel alto
+// gate.m — v7: estilo visual de Fluorite (modal oscuro redondeado centrado),
+// sin campo de texto, lee el portapapeles, valida contra tu server, cierra si inválida.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <stdlib.h>
@@ -25,8 +26,11 @@ static void glog(NSString *msg) {
 
 @interface GateController : NSObject
 @property (nonatomic, strong) UIWindow *window;
-@property (nonatomic, strong) UITextField *keyField;
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *detailLabel;
 @property (nonatomic, assign) BOOL passed;
+@property (nonatomic, assign) BOOL validating;
 @end
 
 @implementation GateController
@@ -38,13 +42,44 @@ static void glog(NSString *msg) {
             return (UIWindowScene *)scene;
         }
     }
-    // fallback: cualquier UIWindowScene
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if ([scene isKindOfClass:[UIWindowScene class]]) {
             return (UIWindowScene *)scene;
         }
     }
     return nil;
+}
+
+- (void)buildCardInView:(UIView *)rootView bounds:(CGRect)bounds {
+    CGFloat cardW = MIN(bounds.size.width - 60, 360);
+    CGFloat cardH = 140;
+    CGFloat x = (bounds.size.width - cardW) / 2;
+    CGFloat y = (bounds.size.height - cardH) / 2;
+
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(x, y, cardW, cardH)];
+    card.backgroundColor = [UIColor colorWithRed:0.18 green:0.18 blue:0.20 alpha:0.98];
+    card.layer.cornerRadius = 18;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = [UIColor colorWithWhite:0.35 alpha:1.0].CGColor;
+    card.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(20, 18, cardW - 40, 28)];
+    title.text = @"Error";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont boldSystemFontOfSize:20];
+    [card addSubview:title];
+
+    UILabel *detail = [[UILabel alloc] initWithFrame:CGRectMake(20, 54, cardW - 40, 70)];
+    detail.numberOfLines = 0;
+    detail.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
+    detail.font = [UIFont systemFontOfSize:16];
+    detail.text = @"Please Copy Key To Your Clipboard";
+    [card addSubview:detail];
+
+    [rootView addSubview:card];
+    self.card = card;
+    self.titleLabel = title;
+    self.detailLabel = detail;
 }
 
 - (void)show {
@@ -60,39 +95,43 @@ static void glog(NSString *msg) {
             w.frame = scene.coordinateSpace.bounds;
         } else {
             w = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-            glog(@"no UIWindowScene — using init without scene");
         }
-        w.windowLevel = UIWindowLevelAlert + 1000;
+        w.windowLevel = CGFLOAT_MAX;
         w.backgroundColor = [UIColor blackColor];
         w.opaque = YES;
 
         UIViewController *vc = [[UIViewController alloc] init];
         vc.view.backgroundColor = [UIColor blackColor];
 
-        UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(40, 220, w.bounds.size.width - 80, 44)];
-        tf.placeholder = @"Enter key";
-        tf.borderStyle = UITextBorderStyleRoundedRect;
-        tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo;
-        [vc.view addSubview:tf];
-
-        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-        btn.frame = CGRectMake(40, 280, w.bounds.size.width - 80, 44);
-        [btn setTitle:@"Validate" forState:UIControlStateNormal];
-        [btn addTarget:self action:@selector(onValidate:) forControlEvents:UIControlEventTouchUpInside];
-        [vc.view addSubview:btn];
+        [self buildCardInView:vc.view bounds:w.bounds];
 
         w.rootViewController = vc;
         [w makeKeyAndVisible];
         self.window = w;
-        self.keyField = tf;
-        glog([NSString stringWithFormat:@"gate shown (windowLevel=%f, scene=%p)", w.windowLevel, scene]);
+        glog(@"gate shown (Fluorite-style card, CGFLOAT_MAX)");
     });
 }
 
-- (void)onValidate:(UIButton *)sender {
-    NSString *key = self.keyField.text ?: @"";
-    glog([NSString stringWithFormat:@"validating key %@", key]);
+- (void)validateClipboard {
+    if (self.passed || self.validating) return;
+    NSString *key = [UIPasteboard generalPasteboard].string;
+    if (!key) key = @"";
+    key = [key stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (key.length == 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.detailLabel.text = @"Please Copy Key To Your Clipboard";
+        });
+        return;
+    }
+    glog([NSString stringWithFormat:@"clipboard key = %@", key]);
+    [self validateKey:key];
+}
+
+- (void)validateKey:(NSString *)key {
+    self.validating = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.detailLabel.text = @"Validating...";
+    });
 
     NSURL *url = [NSURL URLWithString:[kServerURL stringByAppendingString:@"/api/software/auth"]];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
@@ -103,9 +142,12 @@ static void glog(NSString *msg) {
 
     NSURLSession *session = [NSURLSession sharedSession];
     [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        self.validating = NO;
         if (err) {
             glog([NSString stringWithFormat:@"request error: %@", err]);
-            [self showFail:@"Connection failed - check internet"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.detailLabel.text = @"Connection failed. Check internet.";
+            });
             return;
         }
         NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -118,19 +160,18 @@ static void glog(NSString *msg) {
                 glog(@"gate passed");
             });
         } else {
-            [self showFail:json[@"detail"] ?: @"Invalid key"];
+            NSString *detail = json[@"detail"] ?: @"Invalid key";
+            glog([NSString stringWithFormat:@"invalid: %@", detail]);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.titleLabel.text = @"Error";
+                self.detailLabel.text = detail;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    exit(0);
+                });
+            });
         }
     }] resume];
-}
-
-- (void)showFail:(NSString *)detail {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Invalid Key"
-                                                                       message:detail
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Exit" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) { exit(0); }]];
-        [self.window.rootViewController presentViewController:alert animated:YES completion:nil];
-    });
 }
 @end
 
@@ -142,7 +183,6 @@ static void reassert_gate(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (g_gate.window && !g_gate.window.hidden) {
                 [g_gate.window makeKeyAndVisible];
-                [g_gate.window bringSubviewToFront:g_gate.window.rootViewController.view];
             }
         });
     } else {
@@ -154,30 +194,21 @@ __attribute__((constructor))
 static void init_gate(void) {
     glog(@"gate init");
     g_gate = [[GateController alloc] init];
+    [g_gate show];
 
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *note) {
         reassert_gate();
-    }];
-
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeVisibleNotification
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(NSNotification *note) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            reassert_gate();
+            [g_gate validateClipboard];
         });
     }];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [g_gate show];
-    });
-
-    [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
+    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
         reassert_gate();
+        [g_gate validateClipboard];
     }];
 }
