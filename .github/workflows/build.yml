@@ -34,7 +34,7 @@ jobs:
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib \
-            -isysroot "$SDK" -miphoneos-version-min=12.0 -fobjc-arc \
+            -isysroot "$SDK" -miphoneos-version-min=13.0 -fobjc-arc \
             -framework Foundation -framework UIKit -o gate.dylib src/gate.m
 
       - name: Inspect
