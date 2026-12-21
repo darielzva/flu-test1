@@ -1,8 +1,4 @@
-// gate.m — v2
-// Overlay de key encima del juego. Re-asserta si el juego lo tapa.
-// Valida contra tu server. Si es inválida → Exit.
-// Logs a Documents/gate.log.
-
+// gate.m — v3: usa UIWindowScene + windowLevel alto
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <stdlib.h>
@@ -35,21 +31,45 @@ static void glog(NSString *msg) {
 
 @implementation GateController
 
+- (UIWindowScene *)activeScene {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (scene.activationState == UISceneActivationStateForegroundActive &&
+            [scene isKindOfClass:[UIWindowScene class]]) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    // fallback: cualquier UIWindowScene
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    return nil;
+}
+
 - (void)show {
     if (self.passed) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.passed) return;
         if (self.window && !self.window.hidden) return;
 
-        UIWindow *w = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-        w.windowLevel = UIWindowLevelAlert + 100;
+        UIWindowScene *scene = [self activeScene];
+        UIWindow *w;
+        if (scene) {
+            w = [[UIWindow alloc] initWithWindowScene:scene];
+            w.frame = scene.coordinateSpace.bounds;
+        } else {
+            w = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            glog(@"no UIWindowScene — using init without scene");
+        }
+        w.windowLevel = UIWindowLevelAlert + 1000;
         w.backgroundColor = [UIColor blackColor];
         w.opaque = YES;
 
         UIViewController *vc = [[UIViewController alloc] init];
         vc.view.backgroundColor = [UIColor blackColor];
 
-        UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(40, 220, 320-80, 44)];
+        UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(40, 220, w.bounds.size.width - 80, 44)];
         tf.placeholder = @"Enter key";
         tf.borderStyle = UITextBorderStyleRoundedRect;
         tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
@@ -57,7 +77,7 @@ static void glog(NSString *msg) {
         [vc.view addSubview:tf];
 
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-        btn.frame = CGRectMake(40, 280, 320-80, 44);
+        btn.frame = CGRectMake(40, 280, w.bounds.size.width - 80, 44);
         [btn setTitle:@"Validate" forState:UIControlStateNormal];
         [btn addTarget:self action:@selector(onValidate:) forControlEvents:UIControlEventTouchUpInside];
         [vc.view addSubview:btn];
@@ -66,7 +86,7 @@ static void glog(NSString *msg) {
         [w makeKeyAndVisible];
         self.window = w;
         self.keyField = tf;
-        glog(@"gate shown (level Alert+100)");
+        glog(@"gate shown (windowLevel=%f, scene=%p)", w.windowLevel, scene);
     });
 }
 
@@ -123,7 +143,6 @@ static void reassert_gate(void) {
             if (g_gate.window && !g_gate.window.hidden) {
                 [g_gate.window makeKeyAndVisible];
                 [g_gate.window bringSubviewToFront:g_gate.window.rootViewController.view];
-                glog(@"gate reasserted");
             }
         });
     } else {
